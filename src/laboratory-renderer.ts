@@ -34,20 +34,31 @@ uniform vec2 u_uvScale;
 uniform vec2 u_uvOffset;
 uniform vec4 u_phase;
 uniform float u_strength;
-uniform float u_imageAspect;
+uniform vec2 u_sourcePixel;
 varying vec2 v_screen;
 
-float cyanEnergy(vec3 color) {
-  float chroma = smoothstep(0.025, 0.16, min(color.g, color.b) - color.r);
-  float light = smoothstep(0.08, 0.42, max(color.g, color.b));
+float cyanEmission(vec3 color) {
+  float chroma = smoothstep(0.025, 0.18, min(color.g, color.b) - color.r);
+  float light = smoothstep(0.12, 0.46, max(color.g, color.b));
   return chroma * light;
 }
 
+vec3 exposeEmission(vec3 color, float change) {
+  // 压低高光的增亮幅度，使光束在峰值仍保有原图纹理和色相。
+  float peak = max(color.r, max(color.g, color.b));
+  float highlight = 1.0 - 0.72 * smoothstep(0.54, 0.98, peak);
+  float gain = 1.0 + min(change, 0.0) + max(change, 0.0) * highlight;
+  return color * min(gain, 1.0 / max(peak, 0.001));
+}
+
 float inwardPulse(float distance, float phase) {
-  // 正向增加相位，会让等相位光带沿绝对距离减小的方向流向中央。
-  float position = fract(distance * 3.8 + phase);
-  float width = (position - 0.5) / 0.135;
-  return exp(-width * width);
+  // 相位增加时，波峰在两个半轴上都朝向距离为零的晶格。
+  float position = fract(distance / 0.113 + phase);
+  float glow = smoothstep(0.08, 0.50, position)
+    * (1.0 - smoothstep(0.50, 0.94, position));
+  float crest = smoothstep(0.37, 0.51, position)
+    * (1.0 - smoothstep(0.51, 0.69, position));
+  return glow * 0.72 + crest * 0.28;
 }
 
 void main() {
@@ -63,62 +74,66 @@ void main() {
     return;
   }
 
-  vec2 center = vec2(0.643, 0.452);
-  vec2 delta = uv - center;
-  vec2 local = delta / vec2(0.105, 0.18);
-  float ellipse = 1.0 - smoothstep(0.84, 1.03, length(local));
-
-  // 先按源图像素比例旋转采样，避免宽屏纹理中的晶格被挤压成椭圆。
-  float angle = u_phase.y;
-  float cosine = cos(angle);
-  float sine = sin(angle);
-  vec2 pixelOffset = vec2(delta.x * u_imageAspect, delta.y);
-  vec2 rotatedOffset = mat2(cosine, -sine, sine, cosine) * pixelOffset;
-  vec2 rotatedUv = center + vec2(rotatedOffset.x / u_imageAspect, rotatedOffset.y);
-  vec3 rotated = original.rgb;
-  float originalCrystal = cyanEnergy(original.rgb);
-  float rotatedCrystal = 0.0;
-  if (ellipse > 0.0) {
-    rotated = texture2D(u_image, rotatedUv).rgb;
-    rotatedCrystal = cyanEnergy(rotated);
+  vec2 delta = uv - vec2(0.643, 0.452);
+  vec2 distance = abs(delta);
+  bool nearCrystalOrSideBeams = distance.x <= 0.225 && distance.y <= 0.165;
+  bool nearVerticalBeams = distance.x <= 0.025 && uv.y >= 0.188 && uv.y <= 0.687;
+  if (!nearCrystalOrSideBeams && !nearVerticalBeams) {
+    gl_FragColor = original;
+    return;
   }
 
-  // 原、新晶格的并集都参与替换，旧方向的亮线不会作为半透明残影留在底图上。
-  // 只提取青绿结构，外围灰色金属环从始至终沿原UV采样。
-  float featureUnion = smoothstep(0.045, 0.28, max(originalCrystal, rotatedCrystal));
-  float replacement = ellipse * featureUnion;
-  vec3 color = mix(original.rgb, rotated, replacement);
+  vec3 color = original.rgb;
+  vec2 local = delta / vec2(0.095, 0.165);
+  float crystalMask = 1.0 - smoothstep(0.62, 1.0, length(local));
+  if (crystalMask > 0.0) {
+    // 按源图像素重采样原有晶格，边缘逐渐恢复原位，避免裁切接缝。
+    vec2 ripple = vec2(
+      sin(local.y * 8.0 + local.x * 2.7 - u_phase.y),
+      cos(local.x * 7.5 - local.y * 3.5 - u_phase.z)
+    );
+    // 横纵位移合计最多 1 个源图像素，让晶格结构在流动时仍清晰。
+    vec2 shift = ripple * vec2(0.8, 0.6) * u_sourcePixel
+      * crystalMask * u_strength;
+    vec3 refracted = texture2D(u_image, uv + shift).rgb;
+    // 位移前后的发光像素共同参与替换，让亮纹移动时不留下双影。
+    float feature = max(cyanEmission(original.rgb), cyanEmission(refracted));
+    color = mix(original.rgb, refracted, smoothstep(0.045, 0.48, feature));
+    float breath = 0.5 + 0.5 * sin(u_phase.x);
+    float change = mix(-0.34, 0.51, breath) * crystalMask
+      * cyanEmission(color) * u_strength;
+    color = exposeEmission(color, change);
+  }
 
-  float crystal = ellipse * rotatedCrystal;
-  float breathing = 0.5 + 0.5 * sin(u_phase.x);
-  vec3 crystalHue = mix(vec3(0.14, 0.56, 1.0), vec3(0.10, 1.0, 0.57), breathing);
-  float crystalValue = max(rotated.r, max(rotated.g, rotated.b));
-  float coreFlow = inwardPulse(length(local) * 0.7, u_phase.w);
-  vec3 breathingColor = mix(rotated, crystalHue * crystalValue, 0.57);
-  breathingColor *= mix(0.55, 1.60, breathing);
-  breathingColor += crystalHue * (0.045 + 0.16 * breathing + 0.12 * coreFlow);
-  color = mix(color, breathingColor, crystal * u_strength);
+  // 沿原图的两条轴线筛选已有亮纹，发射器之间的暗部保留原始遮挡。
+  float horizontalAxis = 1.0 - smoothstep(0.005, 0.022, distance.y);
+  float horizontalExtent = smoothstep(0.421, 0.451, uv.x)
+    * (1.0 - smoothstep(0.846, 0.868, uv.x));
+  float horizontalMask = horizontalAxis * horizontalExtent
+    * smoothstep(0.068, 0.096, distance.x);
 
-  // 源图横、竖光束独立遮罩：只照亮已有管道的青绿像素，不让脉冲横扫金属。
-  float horizontalAxis = 1.0 - smoothstep(0.007, 0.024, abs(uv.y - 0.454));
-  float horizontalExtent = smoothstep(0.423, 0.45, uv.x)
-    * (1.0 - smoothstep(0.842, 0.869, uv.x));
-  float verticalAxis = 1.0 - smoothstep(0.005, 0.015, abs(uv.x - 0.643));
-  float verticalExtent = smoothstep(0.18, 0.207, uv.y)
-    * (1.0 - smoothstep(0.676, 0.71, uv.y));
-  float horizontalBeam = horizontalAxis * horizontalExtent;
-  float verticalBeam = verticalAxis * verticalExtent;
-  float beam = max(horizontalBeam, verticalBeam) * originalCrystal * (1.0 - ellipse * 0.9);
-  float horizontalFlow = inwardPulse(abs(delta.x) / 0.25, u_phase.w);
-  float verticalFlow = inwardPulse(abs(delta.y) / 0.28, u_phase.w + 0.23);
-  float pulse = max(horizontalFlow * horizontalBeam, verticalFlow * verticalBeam);
-  vec3 beamHue = mix(vec3(0.12, 0.64, 1.0), vec3(0.08, 1.0, 0.75), breathing * 0.7);
-  // 明确的光束行进由外层SVG承担，这里补充管壁反射，避免两层高亮叠白。
-  vec3 beamColor = original.rgb * (0.96 + 0.22 * pulse)
-    + beamHue * (0.012 + 0.065 * pulse);
-  color = mix(color, beamColor, clamp(beam * u_strength, 0.0, 1.0));
+  float verticalAxis = 1.0 - smoothstep(0.008, 0.025, distance.x);
+  float verticalExtent = smoothstep(0.188, 0.212, uv.y)
+    * (1.0 - smoothstep(0.65, 0.687, uv.y));
+  float verticalMask = verticalAxis * verticalExtent
+    * smoothstep(0.108, 0.143, distance.y);
 
-  gl_FragColor = vec4(clamp(color, 0.0, 1.0), original.a);
+  float beamMask = max(horizontalMask, verticalMask);
+  if (beamMask > 0.0) {
+    float travel = distance.x;
+    float phaseOffset = delta.x > 0.0 ? 0.30 : 0.0;
+    if (verticalMask > 0.0) {
+      // 将纵向距离换算为同一源图像素尺度，让四束光以相同速度行进。
+      travel = distance.y * (u_sourcePixel.x / u_sourcePixel.y);
+      phaseOffset = delta.y > 0.0 ? 0.68 : 0.17;
+    }
+    float pulse = inwardPulse(travel, u_phase.w + phaseOffset);
+    float change = mix(-0.16, 0.75, pulse) * beamMask
+      * cyanEmission(original.rgb) * u_strength;
+    color = exposeEmission(color, change);
+  }
+
+  gl_FragColor = vec4(color, original.a);
 }
 `;
 }
@@ -274,7 +289,10 @@ export function createLaboratoryRenderer(
     const offsetUniform = context.getUniformLocation(program, "u_uvOffset");
     const phaseUniform = context.getUniformLocation(program, "u_phase");
     const strengthUniform = context.getUniformLocation(program, "u_strength");
-    const aspectUniform = context.getUniformLocation(program, "u_imageAspect");
+    const sourcePixelUniform = context.getUniformLocation(
+      program,
+      "u_sourcePixel",
+    );
     if (
       position < 0 ||
       !imageUniform ||
@@ -282,7 +300,7 @@ export function createLaboratoryRenderer(
       !offsetUniform ||
       !phaseUniform ||
       !strengthUniform ||
-      !aspectUniform
+      !sourcePixelUniform
     )
       throw new Error("科研场景着色器参数不可用");
 
@@ -292,7 +310,7 @@ export function createLaboratoryRenderer(
       strengthUniform,
       Math.max(0, Math.min(1, finite(strength, 0))),
     );
-    context.uniform1f(aspectUniform, imageWidth / imageHeight);
+    context.uniform2f(sourcePixelUniform, 1 / imageWidth, 1 / imageHeight);
     context.disable(context.DEPTH_TEST);
     context.disable(context.CULL_FACE);
     context.disable(context.BLEND);
@@ -363,10 +381,10 @@ export function createLaboratoryRenderer(
         // 在 CPU 上约束各自相位，长时间运行时仍能避免低精度 GPU 的计时抖动。
         context.uniform4f(
           phaseUniform,
-          fraction(elapsed / 4) * turn,
-          fraction(elapsed / 26) * turn,
-          fraction(elapsed / 7) * turn,
-          fraction(elapsed * 0.7),
+          fraction(elapsed / 4.6) * turn,
+          fraction(elapsed / 4.1) * turn,
+          fraction(elapsed / 5.4) * turn,
+          fraction(elapsed / 2.0),
         );
         context.drawArrays(context.TRIANGLES, 0, 6);
       },
